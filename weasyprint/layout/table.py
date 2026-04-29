@@ -10,6 +10,32 @@ from .percent import resolve_one_percentage, resolve_percentages
 from .preferred import table_and_columns_preferred_widths
 
 
+def _estimate_row_group_height(group, border_spacing_y):
+    """Estimate the height of a row group for page break decisions.
+    
+    This is used before actual layout to decide if a row group with
+    break-inside: avoid should be pushed to the next page.
+    """
+    estimated_height = 0
+    num_rows = len(group.children)
+    if num_rows == 0:
+        return 0
+    
+    for row in group.children:
+        row_estimate = 0
+        for cell in row.children:
+            cell_estimate = 0
+            if cell.style['height'] != 'auto':
+                cell_estimate = cell.style['height']
+            else:
+                cell_estimate = 20
+            row_estimate = max(row_estimate, cell_estimate)
+        estimated_height += row_estimate
+    
+    estimated_height += border_spacing_y * (num_rows - 1)
+    return estimated_height
+
+
 def table_layout(context, table, bottom_space, skip_stack, containing_block,
                  page_is_empty, absolute_boxes, fixed_boxes):
     """Layout for a table box."""
@@ -24,11 +50,53 @@ def table_layout(context, table, bottom_space, skip_stack, containing_block,
     remove_start_decoration = skip_stack is not None and not has_header
     table.remove_decoration(remove_start_decoration, end=False)
 
-    # Set border spacings.
+    # Calculate table scaling for wide tables.
+    # If the table's max content width exceeds the page width, scale it down.
+    table_scale = 1.0
+    if hasattr(table, 'table_max_content_width') and table.table_max_content_width is not None:
+        # Get the available width from containing block
+        cb_width, _ = containing_block
+        
+        # Calculate the table's total width including borders and spacing
+        if collapse:
+            total_border_spacing = 0
+        else:
+            border_spacing_x_orig, _ = table.style['border_spacing']
+            num_columns = len(table.column_widths)
+            total_border_spacing = border_spacing_x_orig * (num_columns + 1)
+        
+        # Calculate the full width needed for the table content
+        full_content_width = table.table_max_content_width + total_border_spacing
+        
+        # Add table borders
+        full_table_width = full_content_width + table.border_left_width + table.border_right_width
+        
+        # Calculate available width (subtract table margins if any)
+        available_width = cb_width
+        if table.margin_left != 'auto':
+            available_width -= table.margin_left
+        if table.margin_right != 'auto':
+            available_width -= table.margin_right
+        
+        # If table is too wide, calculate scale factor
+        if full_table_width > available_width and available_width > 0:
+            table_scale = available_width / full_table_width
+            
+            # Apply scaling to column widths
+            if table.column_widths:
+                table.column_widths = [w * table_scale for w in table.column_widths]
+            
+            # Apply scaling to table width
+            if table.width != 'auto':
+                table.width = table.width * table_scale
+
+    # Set border spacings (apply scaling if needed)
     if collapse:
         border_spacing_x = border_spacing_y = 0
     else:
-        border_spacing_x, border_spacing_y = table.style['border_spacing']
+        border_spacing_x_orig, border_spacing_y_orig = table.style['border_spacing']
+        border_spacing_x = border_spacing_x_orig * table_scale
+        border_spacing_y = border_spacing_y_orig * table_scale
 
     # Define column positions.
     column_widths = table.column_widths
@@ -88,8 +156,21 @@ def table_layout(context, table, bottom_space, skip_stack, containing_block,
         new_group_children = []
         # For each row, cells for which this is the last row (with rowspan).
         ending_cells_by_row = [[] for row in group.children]
+        # Track cells that span multiple rows (rowspan) for proper pagination.
+        spanning_cells = {}
 
         is_group_start = skip_stack is None
+        
+        # Check if this row group has break-inside: avoid and estimate if
+        # it will fit on the current page. If not, push it to the next page.
+        if is_group_start and not page_is_empty:
+            group_avoid_break = avoid_page_break(group.style['break_inside'], context)
+            if group_avoid_break:
+                estimated_height = _estimate_row_group_height(group, border_spacing_y)
+                estimated_end_y = position_y + estimated_height
+                if context.overflows_page(bottom_space, estimated_end_y):
+                    return None, None, next_page
+
         if is_group_start:
             skip = 0
         else:
@@ -210,14 +291,50 @@ def table_layout(context, table, bottom_space, skip_stack, containing_block,
                 if cell.computed_height != 'auto':
                     cell.height = max(cell.height, cell.computed_height)
                 new_row_children.append(cell)
+                
+                # Track cells that span multiple rows (rowspan > 1)
+                if cell.rowspan > 1:
+                    for span_row in range(index_row + 1, index_row + cell.rowspan):
+                        if span_row not in spanning_cells:
+                            spanning_cells[span_row] = []
+                        spanning_cells[span_row].append(cell)
+
+            # Check for break-inside: avoid on row or any spanning cells
+            # before checking if we need to break.
+            row_avoid_break = avoid_page_break(row.style['break_inside'], context)
+            cell_avoid_break = any(
+                avoid_page_break(cell.style['break_inside'], context)
+                for cell in row.children)
+            # Also check if any spanning cells have break-inside: avoid
+            spanning_avoid_break = False
+            for cell in spanning_cells.get(index_row, []):
+                if avoid_page_break(cell.style['break_inside'], context):
+                    spanning_avoid_break = True
+                    break
+            
+            # If this row needs to avoid breaks, check if it will fit on the page.
+            # If not, push it to the next page.
+            if not page_is_empty and (row_avoid_break or cell_avoid_break or spanning_avoid_break):
+                # Estimate the height of this row and any spanning rows
+                row_estimate = 0
+                for cell in row.children:
+                    cell_estimate = cell.height if cell.height != 'auto' else 20
+                    row_estimate = max(row_estimate, cell_estimate)
+                # Also account for any rows that this row's cells span into
+                max_rowspan = max(cell.rowspan for cell in row.children) if row.children else 1
+                estimated_end_y = position_y + row_estimate * max_rowspan
+                
+                if context.overflows_page(bottom_space, estimated_end_y):
+                    # This row won't fit, push to next page
+                    resume_at = {index_row: {}}
+                    remove_placeholders(
+                        context, new_row_children, absolute_boxes, fixed_boxes)
+                    break
 
             if resume_at and not page_is_empty:
                 # Avoid break when "break-inside: avoid" is set on row or any
                 # on its cells.
-                avoid_break = (
-                    avoid_page_break(row.style['break_inside'], context) or any(
-                        avoid_page_break(cell.style['break_inside'], context)
-                        for cell in row.children))
+                avoid_break = row_avoid_break or cell_avoid_break or spanning_avoid_break
                 if avoid_break:
                     resume_at = {index_row: {}}
                     remove_placeholders(
@@ -314,9 +431,54 @@ def table_layout(context, table, bottom_space, skip_stack, containing_block,
                 else:
                     break_cell = True
 
+            # Check if any spanning cells would be split by a page break
+            # and ensure we handle them properly.
+            has_spanning_cells = index_row in spanning_cells
+            
             # Break if this row overflows the page, unless there is no
             # other content on the page.
             overflow = context.overflows_page(bottom_space, next_position_y)
+            
+            # If there are spanning cells that would be split, we need to
+            # handle this carefully. Check if the entire spanning block fits.
+            if has_spanning_cells and overflow and not page_is_empty:
+                # Find the maximum row that any spanning cell on this row covers
+                max_spanned_row = index_row
+                for cell in spanning_cells.get(index_row, []):
+                    spanned_end = index_row + cell.rowspan - 1
+                    if spanned_end > max_spanned_row:
+                        max_spanned_row = spanned_end
+                
+                # If this is not the last row of any spanning cell,
+                # and there are spanning cells, we need to check if we
+                # should push the whole block to the next page.
+                # Check if any spanning cell starts on this row or earlier
+                # and continues past this row.
+                spanning_continues = False
+                for cell in row.children:
+                    if cell.rowspan > 1:
+                        spanning_continues = True
+                        break
+                for cell in spanning_cells.get(index_row, []):
+                    spanning_continues = True
+                    break
+                
+                if spanning_continues:
+                    # Check if any of the spanning cells or rows have
+                    # break-inside: avoid. If so, push to next page.
+                    should_avoid = (
+                        avoid_page_break(row.style['break_inside'], context) or
+                        any(avoid_page_break(cell.style['break_inside'], context)
+                            for cell in row.children) or
+                        any(avoid_page_break(cell.style['break_inside'], context)
+                            for cell in spanning_cells.get(index_row, [])))
+                    
+                    if should_avoid:
+                        remove_placeholders(
+                            context, row.children, absolute_boxes, fixed_boxes)
+                        resume_at = {index_row: None}
+                        break
+            
             if not page_is_empty and overflow:
                 remove_placeholders(context, row.children, absolute_boxes, fixed_boxes)
                 if new_group_children:
@@ -739,6 +901,11 @@ def auto_table_layout(context, box, containing_block):
      column_intrinsic_percentages, constrainedness,
      total_horizontal_border_spacing, grid) = table_and_columns_preferred_widths(
          context, box, outer=False)
+    
+    # Store the max content width for later scaling decision
+    table.table_max_content_width = table_max_content_width
+    table.table_min_content_width = table_min_content_width
+    table.column_max_content_widths = column_max_content_widths[:]
 
     margins = 0
     if box.margin_left != 'auto':
@@ -829,6 +996,7 @@ def table_wrapper_width(context, wrapper, containing_block):
 
     if table.style['table_layout'] == 'fixed' and table.width != 'auto':
         fixed_table_layout(wrapper)
+        table.table_max_content_width = None
     else:
         auto_table_layout(context, wrapper, containing_block)
 
